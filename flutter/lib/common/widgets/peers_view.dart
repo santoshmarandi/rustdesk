@@ -635,13 +635,7 @@ class _DiscoveredPeersViewState extends State<DiscoveredPeersView>
 
   @override
   Widget build(BuildContext context) {
-    final list = BasePeersView(
-      peerTabIndex: PeerTabIndex.lan,
-      peerCardBuilder: (Peer peer) => DiscoveredPeerCard(
-        peer: peer,
-        menuPadding: widget.menuPadding,
-      ),
-    );
+    final list = _DiscoveredPeersList(menuPadding: widget.menuPadding);
     if (!isAndroid && !isIOS) {
       return list;
     }
@@ -652,6 +646,18 @@ class _DiscoveredPeersViewState extends State<DiscoveredPeersView>
       ],
     );
   }
+}
+
+class _DiscoveredPeersList extends BasePeersView {
+  _DiscoveredPeersList({EdgeInsets? menuPadding, Key? key})
+      : super(
+          key: key,
+          peerTabIndex: PeerTabIndex.lan,
+          peerCardBuilder: (Peer peer) => DiscoveredPeerCard(
+            peer: peer,
+            menuPadding: menuPadding,
+          ),
+        );
 }
 
 class AddressBookPeersView extends BasePeersView {
