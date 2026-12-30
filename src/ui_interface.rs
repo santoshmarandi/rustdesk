@@ -868,6 +868,24 @@ pub fn peer_exists(id: &str) -> bool {
 }
 
 #[inline]
+fn preferred_lan_ip(ip_mac: &HashMap<String, String>) -> String {
+    let mut fallback = String::new();
+    for ip in ip_mac.keys() {
+        if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() {
+            if v4.is_private() || v4.is_link_local() {
+                return ip.clone();
+            }
+            if fallback.is_empty() {
+                fallback = ip.clone();
+            }
+        } else if fallback.is_empty() {
+            fallback = ip.clone();
+        }
+    }
+    fallback
+}
+
+#[inline]
 pub fn get_lan_peers() -> Vec<HashMap<&'static str, String>> {
     config::LanPeers::load()
         .peers
@@ -878,6 +896,15 @@ pub fn get_lan_peers() -> Vec<HashMap<&'static str, String>> {
                 ("username", peer.username.clone()),
                 ("hostname", peer.hostname.clone()),
                 ("platform", peer.platform.clone()),
+                ("ip", preferred_lan_ip(&peer.ip_mac)),
+                (
+                    "online",
+                    if peer.online {
+                        "true".to_owned()
+                    } else {
+                        "false".to_owned()
+                    },
+                ),
             ])
         })
         .collect()

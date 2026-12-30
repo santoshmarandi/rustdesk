@@ -59,6 +59,13 @@ class _PeerCardState extends State<_PeerCard>
         stateGlobal.isPortrait.isTrue ? _buildPortrait() : _buildLandscape());
   }
 
+  String _connectTarget(Peer peer) {
+    if (widget.tab == PeerTabIndex.lan && peer.ip.isNotEmpty) {
+      return peer.ip;
+    }
+    return peer.id;
+  }
+
   Widget gestureDetector({required Widget child}) {
     final PeerTabModel peerTabModel = Provider.of(context);
     final peer = super.widget.peer;
@@ -67,13 +74,13 @@ class _PeerCardState extends State<_PeerCard>
         excludeFromSemantics: isWebDesktop,
         onDoubleTap: peerTabModel.multiSelectionMode
             ? null
-            : () => widget.connect(context, peer.id),
+            : () => widget.connect(context, _connectTarget(peer)),
         onTap: () {
           if (peerTabModel.multiSelectionMode) {
             peerTabModel.select(peer);
           } else {
             if (isMobile) {
-              widget.connect(context, peer.id);
+              widget.connect(context, _connectTarget(peer));
             } else {
               peerTabModel.select(peer);
             }
@@ -135,9 +142,20 @@ class _PeerCardState extends State<_PeerCard>
   }
 
   makeChild(bool isPortrait, Peer peer) {
-    final name = hideUsernameOnCard == true
+    final isLanWithIp = widget.tab == PeerTabIndex.lan && peer.ip.isNotEmpty;
+    final hostLabel = hideUsernameOnCard == true
         ? peer.hostname
         : '${peer.username}${peer.username.isNotEmpty && peer.hostname.isNotEmpty ? '@' : ''}${peer.hostname}';
+    final primaryTitle = isLanWithIp
+        ? (peer.alias.isNotEmpty
+            ? peer.alias
+            : (peer.hostname.isNotEmpty
+                ? peer.hostname
+                : (peer.username.isNotEmpty ? peer.username : peer.ip)))
+        : (peer.alias.isEmpty ? formatID(peer.id) : peer.alias);
+    final name = isLanWithIp
+        ? '${peer.ip}${peer.id.isNotEmpty ? '  •  ${formatID(peer.id)}' : ''}'
+        : hostLabel;
     final greyStyle = TextStyle(
         fontSize: 11,
         color: Theme.of(context).textTheme.titleLarge?.color?.withOpacity(0.6));
@@ -189,7 +207,7 @@ class _PeerCardState extends State<_PeerCard>
                         getOnline(isPortrait ? 4 : 8, peer.online),
                         Expanded(
                             child: Text(
-                          peer.alias.isEmpty ? formatID(peer.id) : peer.alias,
+                          primaryTitle,
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.titleSmall,
                         )),
@@ -204,7 +222,13 @@ class _PeerCardState extends State<_PeerCard>
                                 alignment: Alignment.centerLeft,
                                 child: Text(
                                   name,
-                                  style: isPortrait ? null : greyStyle,
+                                  style: isLanWithIp
+                                      ? TextStyle(
+                                          fontSize: isPortrait ? 13 : 11,
+                                          fontWeight: FontWeight.w500,
+                                          color: MyTheme.accent,
+                                        )
+                                      : (isPortrait ? null : greyStyle),
                                   textAlign: TextAlign.start,
                                   overflow: TextOverflow.ellipsis,
                                 ),
@@ -1605,7 +1629,9 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
       }
     }
   }
-  connect(context, peer.id,
+  final targetId =
+      (tab == PeerTabIndex.lan && peer.ip.isNotEmpty) ? peer.ip : peer.id;
+  connect(context, targetId,
       loginMethod: loginMethod,
       password: password,
       isSharedPassword: isSharedPassword,

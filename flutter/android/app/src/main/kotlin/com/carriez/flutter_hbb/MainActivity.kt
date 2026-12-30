@@ -78,6 +78,7 @@ class MainActivity : FlutterActivity() {
 
     private var isAudioStart = false
     private val audioRecordHandle = AudioRecordHandle(this, { false }, { isAudioStart })
+    private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -251,9 +252,28 @@ class MainActivity : FlutterActivity() {
             _rdClipboardManager = RdClipboardManager(getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
             FFI.setClipboardManager(_rdClipboardManager!!)
         }
+        try {
+            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+            if (wifiManager != null && multicastLock == null) {
+                multicastLock = wifiManager.createMulticastLock("rustdesk_lan_discovery").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(logTag, "Failed to acquire MulticastLock: ${e.message}")
+        }
     }
 
     override fun onDestroy() {
+        try {
+            multicastLock?.let {
+                if (it.isHeld) it.release()
+            }
+            multicastLock = null
+        } catch (e: Exception) {
+            Log.w(logTag, "Failed to release MulticastLock: ${e.message}")
+        }
         documentPicker.close()
         Log.e(logTag, "onDestroy")
         // The process can outlive the UI whenever something keeps it alive:
@@ -346,6 +366,29 @@ class MainActivity : FlutterActivity() {
                     } ?: let {
                         result.success(false)
                     }
+                }
+                "get_local_ips" -> {
+                    val ips = mutableListOf<String>()
+                    try {
+                        val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
+                        while (interfaces != null && interfaces.hasMoreElements()) {
+                            val iface = interfaces.nextElement()
+                            if (!iface.isUp || iface.isLoopback) continue
+                            val addrs = iface.inetAddresses
+                            while (addrs.hasMoreElements()) {
+                                val addr = addrs.nextElement()
+                                if (addr is java.net.Inet4Address && !addr.isLoopbackAddress) {
+                                    val ip = addr.hostAddress
+                                    if (!ip.isNullOrEmpty() && !ips.contains(ip)) {
+                                        ips.add(ip)
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.w(logTag, "get_local_ips failed: ${e.message}")
+                    }
+                    result.success(ips)
                 }
                 "check_service" -> {
                     Companion.flutterMethodChannel?.invokeMethod(

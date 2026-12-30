@@ -68,6 +68,12 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
         crate::platform::android_log::initialize();
         #[cfg(feature = "mediacodec")]
         scrap::mediacodec::check_mediacodec();
+        // Enable direct IP connections by default on Android for offline hotspot/Wi-Fi use.
+        if config::Config::get_option("direct-server").is_empty() {
+            config::Config::set_option("direct-server".to_owned(), "Y".to_owned());
+        }
+        crate::lan::start_listening_once();
+        crate::rendezvous_mediator::start_android_direct_server_bg();
         crate::common::test_rendezvous_server();
         crate::common::test_nat_type();
     }

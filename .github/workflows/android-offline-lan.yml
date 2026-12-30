@@ -1,0 +1,289 @@
+name: Build Android Offline LAN APK (Android 7+)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - android-offline-lan
+
+permissions:
+  contents: write
+
+env:
+  RUST_VERSION: "1.75"
+  CARGO_EXPAND_VERSION: "1.0.95"
+  FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
+  CARGO_NDK_VERSION: "3.1.2"
+  ANDROID_FLUTTER_VERSION: "3.24.5"
+  BRIDGE_FLUTTER_VERSION: "3.22.3"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  NDK_VERSION: "r28c"
+  VERSION: "1.5.5-offline-lan"
+
+jobs:
+  generate-bridge:
+    name: Generate flutter-rust-bridge
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install prerequisites
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ca-certificates \
+            clang \
+            cmake \
+            curl \
+            gcc \
+            git \
+            g++ \
+            libclang-dev \
+            libgtk-3-dev \
+            llvm-dev \
+            nasm \
+            ninja-build \
+            pkg-config \
+            wget
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-unknown-linux-gnu
+          components: "rustfmt"
+
+      - uses: Swatinem/rust-cache@e18b497796c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          prefix-key: bridge-offline-ubuntu-22.04
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.BRIDGE_FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install flutter_rust_bridge deps
+        shell: bash
+        run: |
+          cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked
+          cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
+          sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          pushd flutter && flutter pub get --enforce-lockfile && popd
+
+      - name: Run flutter_rust_bridge_codegen
+        run: |
+          ~/.cargo/bin/flutter_rust_bridge_codegen \
+            --rust-input ./src/flutter_ffi.rs \
+            --dart-output ./flutter/lib/generated_bridge.dart \
+            --c-output ./flutter/macos/Runner/bridge_generated.h
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+
+      - name: Upload bridge artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bridge-artifact
+          path: |
+            ./src/bridge_generated.rs
+            ./src/bridge_generated.io.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+            ./flutter/macos/Runner/bridge_generated.h
+            ./flutter/ios/Runner/bridge_generated.h
+
+  build-android:
+    needs: [generate-bridge]
+    name: Build APK (${{ matrix.job.arch }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - arch: arm64-v8a
+            target: aarch64-linux-android
+            flutter_target: android-arm64
+            ndk_lib_dir: aarch64-linux-android
+            ndk_script: ./flutter/ndk_arm64.sh
+            vcpkg_target: arm64-v8a
+            apk_name: app-arm64-v8a-release.apk
+          - arch: armeabi-v7a
+            target: armv7-linux-androideabi
+            flutter_target: android-arm
+            ndk_lib_dir: arm-linux-androideabi
+            ndk_script: ./flutter/ndk_arm.sh
+            vcpkg_target: armeabi-v7a
+            apk_name: app-armeabi-v7a-release.apk
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: false
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang \
+            cmake \
+            curl \
+            gcc-multilib \
+            git \
+            g++ \
+            g++-multilib \
+            libc6-dev \
+            libclang-dev \
+            libunwind-dev \
+            llvm-dev \
+            nasm \
+            ninja-build \
+            openjdk-17-jdk-headless \
+            pkg-config \
+            wget
+
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
+          cache: true
+
+      - name: Patch Flutter 3.24.5
+        run: |
+          cd $(dirname $(dirname $(which flutter)))
+          git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+
+      - name: Get Flutter packages
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+        id: setup-ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: /opt/artifacts/vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Build vcpkg Android dependencies
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          if ! ./flutter/build_android_deps.sh "${{ matrix.job.vcpkg_target }}"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r f; do
+              echo "$f:"
+              tail -n 60 "$f"
+            done
+            exit 1
+          fi
+        shell: bash
+
+      - name: Download bridge artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: "rustfmt"
+
+      - uses: Swatinem/rust-cache@e18b497796c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          prefix-key: android-${{ matrix.job.arch }}
+
+      - name: Build librustdesk.so
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          rustup target add ${{ matrix.job.target }}
+          cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
+          ${{ matrix.job.ndk_script }}
+
+      - name: Build signed APK
+        shell: bash
+        env:
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
+          sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
+          sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+          mkdir -p ./flutter/android/app/src/main/jniLibs/${{ matrix.job.arch }}
+          cp "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/${{ matrix.job.ndk_lib_dir }}/libc++_shared.so" ./flutter/android/app/src/main/jniLibs/${{ matrix.job.arch }}/
+          cp "./target/${{ matrix.job.target }}/release/liblibrustdesk.so" ./flutter/android/app/src/main/jniLibs/${{ matrix.job.arch }}/librustdesk.so
+          pushd flutter
+          flutter build apk --release --target-platform ${{ matrix.job.flutter_target }} --split-per-abi
+          mv "build/app/outputs/flutter-apk/${{ matrix.job.apk_name }}" "../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.apk"
+          popd
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}
+          path: ./rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.apk
+
+  publish-release:
+    needs: [build-android]
+    name: Publish APK release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download APKs
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: ./apks
+          merge-multiple: true
+
+      - name: List APKs
+        run: ls -lh ./apks
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
+        with:
+          tag_name: "v${{ env.VERSION }}"
+          name: "RustDesk Offline LAN v${{ env.VERSION }} (Android 7+)"
+          body: |
+            Custom RustDesk Android build for offline Hotspot / Wi-Fi direct connection (no account, no internet required).
+
+            ### Downloads
+            - **arm64-v8a** (`rustdesk-${{ env.VERSION }}-arm64-v8a.apk`): Most Android 7–16 phones (64-bit).
+            - **armeabi-v7a** (`rustdesk-${{ env.VERSION }}-armeabi-v7a.apk`): Older 32-bit Android 7 phones.
+
+            ### Changes
+            - Supports **Android 7+** (`minSdkVersion 22`, NDK platform API 21)
+            - Auto-enables **Direct IP Access** (port `21118`) and **LAN Discovery** (port `21119`) on app open
+            - Fixes Android empty-MAC IP dropping bug in LAN discovery
+            - Adds subnet-directed broadcast + hotspot gateway `.1` unicast probing + passive ping discovery
+            - Acquires Android `WifiManager.MulticastLock`
+            - Broadcasts real device name (`brand-model`) instead of `localhost`/`unknown`
+            - Opens on the **Discovered** tab by default with auto-scan every 4s, local IP display, and **one-tap direct IP connect**
+          prerelease: true
+          target_commitish: ${{ github.sha }}
+          files: ./apks/*.apk

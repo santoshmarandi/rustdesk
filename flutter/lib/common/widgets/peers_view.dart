@@ -187,25 +187,34 @@ class _PeersViewState extends State<_PeersView>
       child: Consumer<Peers>(builder: (context, peers, child) {
         if (peers.peers.isEmpty) {
           gFFI.peerTabModel.setCurrentTabCachedPeers([]);
+          final isMobileLan =
+              (isAndroid || isIOS) && widget.peerTabIndex == PeerTabIndex.lan;
           return Center(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(
-                  Icons.sentiment_very_dissatisfied_rounded,
-                  color: Theme.of(context).tabBarTheme.labelColor,
-                  size: 40,
-                ).paddingOnly(bottom: 10),
-                Text(
-                  translate(
-                    _emptyMessages[widget.peers.loadEvent] ?? 'Empty',
-                  ),
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(
+                    isMobileLan
+                        ? Icons.wifi_find_rounded
+                        : Icons.sentiment_very_dissatisfied_rounded,
                     color: Theme.of(context).tabBarTheme.labelColor,
+                    size: 40,
+                  ).paddingOnly(bottom: 10),
+                  Text(
+                    isMobileLan
+                        ? 'Searching for nearby phones...\n\nConnect both phones to the same Hotspot or Wi-Fi and open RustDesk on both. No internet or account required.'
+                        : translate(
+                            _emptyMessages[widget.peers.loadEvent] ?? 'Empty',
+                          ),
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: Theme.of(context).tabBarTheme.labelColor,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           );
         } else {
@@ -330,7 +339,9 @@ class _PeersViewState extends State<_PeersView>
           final skipIfMobile =
               (isAndroid || isIOS) && !stateGlobal.isInMainPage;
           final skipIfNotActive = skipIfIsWeb || skipIfMobile || !_isActive;
-          if (!skipIfNotActive && (_queryCount < _maxQueryCount || !p)) {
+          if (!skipIfNotActive &&
+              widget.peerTabIndex != PeerTabIndex.lan &&
+              (_queryCount < _maxQueryCount || !p)) {
             if (now.difference(_lastQueryTime) >= _queryInterval) {
               if (_curPeers.isNotEmpty) {
                 bind.queryOnlines(ids: _curPeers.toList(growable: false));
@@ -346,6 +357,9 @@ class _PeersViewState extends State<_PeersView>
   }
 
   _queryOnlines(bool isLoadEvent) {
+    if (widget.peerTabIndex == PeerTabIndex.lan) {
+      return;
+    }
     if (_curPeers.isNotEmpty) {
       bind.queryOnlines(ids: _curPeers.toList(growable: false));
       _queryCount = 0;
@@ -490,24 +504,153 @@ class FavoritePeersView extends BasePeersView {
   }
 }
 
-class DiscoveredPeersView extends BasePeersView {
-  DiscoveredPeersView(
-      {Key? key, EdgeInsets? menuPadding, ScrollController? scrollController})
-      : super(
-          key: key,
-          peerTabIndex: PeerTabIndex.lan,
-          peerCardBuilder: (Peer peer) => DiscoveredPeerCard(
-            peer: peer,
-            menuPadding: menuPadding,
-          ),
-        );
+class DiscoveredPeersView extends StatefulWidget {
+  final EdgeInsets? menuPadding;
+  final ScrollController? scrollController;
+
+  const DiscoveredPeersView({
+    Key? key,
+    this.menuPadding,
+    this.scrollController,
+  }) : super(key: key);
+
+  @override
+  State<DiscoveredPeersView> createState() => _DiscoveredPeersViewState();
+}
+
+class _DiscoveredPeersViewState extends State<DiscoveredPeersView>
+    with WidgetsBindingObserver {
+  Timer? _scanTimer;
+  List<String> _localIps = [];
+  bool _scanning = false;
+  bool _foreground = true;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _refreshNow();
+    if (isAndroid || isIOS) {
+      _loadLocalIps();
+      _scanTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+        if (mounted && _foreground) {
+          bind.mainDiscover();
+          if (isAndroid) _loadLocalIps();
+        }
+      });
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+    if (_foreground && (isAndroid || isIOS)) {
+      _refreshNow();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _scanTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _loadLocalIps() async {
+    if (!isAndroid) return;
+    try {
+      final res = await gFFI.invokeMethodWithResult<List<dynamic>>('get_local_ips');
+      if (mounted && res != null) {
+        final ips = res.map((e) => e.toString()).where((s) => s.isNotEmpty).toList();
+        if (!listEquals(ips, _localIps)) {
+          setState(() => _localIps = ips);
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _refreshNow() async {
+    bind.mainLoadLanPeers();
+    bind.mainDiscover();
+    if (isAndroid) _loadLocalIps();
+    if (mounted) {
+      setState(() => _scanning = true);
+      Future.delayed(const Duration(seconds: 3), () {
+        if (mounted) setState(() => _scanning = false);
+      });
+    }
+  }
+
+  Widget _buildOfflineHeader(BuildContext context) {
+    final ipText = _localIps.isEmpty ? 'Wi-Fi / Hotspot off' : _localIps.join(', ');
+    return Card(
+      margin: const EdgeInsets.only(left: 2, right: 2, top: 6, bottom: 6),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Row(
+          children: [
+            Icon(
+              Icons.wifi_tethering,
+              size: 20,
+              color: _localIps.isEmpty ? MyTheme.darkGray : Colors.green,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    'My IP: $ipText',
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const Text(
+                    'Auto-detecting phones on Hotspot / Wi-Fi (Offline)',
+                    style: TextStyle(fontSize: 11, color: MyTheme.darkGray),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              tooltip: 'Scan',
+              onPressed: _refreshNow,
+              icon: _scanning
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.refresh),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    final widget = super.build(context);
-    bind.mainLoadLanPeers();
-    bind.mainDiscover();
-    return widget;
+    final list = BasePeersView(
+      peerTabIndex: PeerTabIndex.lan,
+      peerCardBuilder: (Peer peer) => DiscoveredPeerCard(
+        peer: peer,
+        menuPadding: widget.menuPadding,
+      ),
+    );
+    if (!isAndroid && !isIOS) {
+      return list;
+    }
+    return Column(
+      children: [
+        _buildOfflineHeader(context),
+        Expanded(child: list),
+      ],
+    );
   }
 }
 

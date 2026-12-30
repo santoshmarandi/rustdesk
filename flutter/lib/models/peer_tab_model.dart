@@ -109,10 +109,11 @@ class PeerTabModel with ChangeNotifier {
       debugPrint("failed to get peer tab order list: $e");
     }
     // init currentTab
-    _currentTab =
-        int.tryParse(bind.getLocalFlutterOption(k: kOptionPeerTabIndex)) ?? 0;
+    final savedTab = bind.getLocalFlutterOption(k: kOptionPeerTabIndex);
+    _currentTab = int.tryParse(savedTab) ??
+        (isMobile ? PeerTabIndex.lan.index : 0);
     if (_currentTab < 0 || _currentTab >= maxTabCount) {
-      _currentTab = 0;
+      _currentTab = isMobile ? PeerTabIndex.lan.index : 0;
     }
     _trySetCurrentTabToFirstVisibleEnabled();
   }

@@ -125,11 +125,25 @@ pub(super) fn merge(
         _ => HashMap::new(),
     };
     for (ip, mac) in peer.ip_mac {
-        if mac.is_empty() || addresses.get(&ip) == Some(&mac) {
+        if mac.is_empty() {
+            if !addresses.contains_key(&ip) && addresses.len() >= MAX_ADDRESSES {
+                throttled_log!(LOG_INTERVAL, warn, "LAN discovery address limit reached");
+                continue;
+            }
+            addresses.entry(ip).or_default();
+            continue;
+        }
+        if addresses.get(&ip) == Some(&mac) {
             continue;
         }
         let Ok(parsed) = mac.parse::<wol::MacAddr>() else {
-            log::trace!("Ignoring invalid LAN discovery MAC address");
+            // Keep the IP even when a platform supplies a non-standard/redacted MAC.
+            if !addresses.contains_key(&ip) && addresses.len() >= MAX_ADDRESSES {
+                throttled_log!(LOG_INTERVAL, warn, "LAN discovery address limit reached");
+                continue;
+            }
+            addresses.entry(ip).or_default();
+            log::trace!("Keeping LAN discovery IP with invalid MAC address");
             continue;
         };
         addresses.retain(|_, old| old.parse().ok() != Some(parsed));
@@ -166,5 +180,23 @@ mod tests {
         let saved = merge(peer.clone(), Some(old), MAX_PEERS).unwrap();
         assert!(saved.online);
         assert_eq!(saved.ip_mac, peer.ip_mac);
+    }
+
+    #[test]
+    fn keeps_ip_when_mac_is_empty() {
+        let peer = DiscoveryPeer {
+            id: "987654".into(),
+            hostname: "Android-Phone".into(),
+            platform: "Android".into(),
+            online: true,
+            ip_mac: HashMap::from([("192.168.43.1".into(), String::new())]),
+            ..Default::default()
+        };
+        let saved = merge(peer, None, 0).unwrap();
+        assert!(saved.online);
+        assert_eq!(
+            saved.ip_mac.get("192.168.43.1").map(String::as_str),
+            Some("")
+        );
     }
 }

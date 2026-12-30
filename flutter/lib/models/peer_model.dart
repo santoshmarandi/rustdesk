@@ -22,6 +22,7 @@ class Peer {
   String device_group_name;
   String note;
   bool? sameServer;
+  String ip;
 
   String getId() {
     if (alias != '') {
@@ -42,10 +43,12 @@ class Peer {
         forceAlwaysRelay = json['forceAlwaysRelay'] == 'true',
         rdpPort = json['rdpPort'] ?? '',
         rdpUsername = json['rdpUsername'] ?? '',
+        online = json['online'] == true || json['online'] == 'true',
         loginName = json['loginName'] ?? '',
         device_group_name = json['device_group_name'] ?? '',
         note = json['note'] is String ? json['note'] : '',
-        sameServer = json['same_server'];
+        sameServer = json['same_server'],
+        ip = json['ip'] ?? '';
 
   Map<String, dynamic> toJson() {
     return <String, dynamic>{
@@ -64,6 +67,8 @@ class Peer {
       'device_group_name': device_group_name,
       'note': note,
       'same_server': sameServer,
+      'ip': ip,
+      'online': online,
     };
   }
 
@@ -109,6 +114,7 @@ class Peer {
     required this.device_group_name,
     required this.note,
     this.sameServer,
+    this.ip = '',
   });
 
   Peer.loading()
@@ -142,7 +148,8 @@ class Peer {
         rdpUsername == other.rdpUsername &&
         device_group_name == other.device_group_name &&
         loginName == other.loginName &&
-        note == other.note;
+        note == other.note &&
+        ip == other.ip;
   }
 
   factory Peer.copy(Peer other) {
@@ -161,7 +168,8 @@ class Peer {
         loginName: other.loginName,
         device_group_name: other.device_group_name,
         note: other.note,
-        sameServer: other.sameServer);
+        sameServer: other.sameServer,
+        ip: other.ip);
     peer.online = other.online;
     return peer;
   }
@@ -259,9 +267,19 @@ class Peers extends ChangeNotifier {
       restPeerIds = (evt['ids'] as String).split(',');
     }
 
+    final isLan = loadEvent == 'load_lan_peers';
     for (var peer in peers) {
-      final state = onlineStates[peer.id];
-      peer.online = state != null && state != false;
+      if (isLan) {
+        // Discovered LAN peers carry offline-accurate online status from Rust.
+        // Fall back to prior online state only if the payload had no IP/online flag.
+        if (!peer.online && peer.ip.isEmpty) {
+          final state = onlineStates[peer.id];
+          peer.online = state != null && state != false;
+        }
+      } else {
+        final state = onlineStates[peer.id];
+        peer.online = state != null && state != false;
+      }
     }
     event = UpdateEvent.load;
     notifyListeners();

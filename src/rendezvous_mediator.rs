@@ -342,6 +342,9 @@ impl RendezvousMediator {
             crate::test_rendezvous_server();
         }
         let server_cloned = server.clone();
+        #[cfg(target_os = "android")]
+        start_direct_server_once(server_cloned);
+        #[cfg(not(target_os = "android"))]
         tokio::spawn(async move {
             direct_server(server_cloned).await;
         });
@@ -350,9 +353,8 @@ impl RendezvousMediator {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let start_lan_listening = crate::platform::is_installed();
         if start_lan_listening {
-            std::thread::spawn(move || {
-                allow_err!(super::lan::start_listening());
-            });
+            #[cfg(not(target_os = "ios"))]
+            super::lan::start_listening_once();
         }
         scrap::codec::test_av1();
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
@@ -1419,6 +1421,44 @@ fn get_direct_port() -> i32 {
         port = RENDEZVOUS_PORT + 2;
     }
     port
+}
+
+#[cfg(target_os = "android")]
+static DIRECT_SERVER_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
+fn start_direct_server_once(server: ServerPtr) {
+    if DIRECT_SERVER_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        tokio::spawn(async move {
+            direct_server(server).await;
+        });
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn start_android_direct_server_bg() {
+    if DIRECT_SERVER_STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        std::thread::spawn(|| {
+            if let Ok(rt) = hbb_common::tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                rt.block_on(async {
+                    direct_server(new_server()).await;
+                });
+            } else {
+                DIRECT_SERVER_STARTED.store(false, Ordering::SeqCst);
+            }
+        });
+    }
 }
 
 async fn direct_server(server: ServerPtr) {

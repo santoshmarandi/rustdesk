@@ -27,6 +27,74 @@ mod discovery;
 type Message = RendezvousMessage;
 
 #[cfg(not(target_os = "ios"))]
+pub(super) fn start_listening_once() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        std::thread::spawn(|| {
+            allow_err!(start_listening());
+        });
+    });
+}
+
+#[cfg(not(target_os = "ios"))]
+fn local_device_name() -> String {
+    #[cfg(target_os = "android")]
+    {
+        let dev_name = crate::common::DEVICE_NAME.lock().unwrap().trim().to_owned();
+        if !dev_name.is_empty() && dev_name.to_lowercase() != "flutter" {
+            return dev_name;
+        }
+    }
+    let mut hostname = crate::whoami_hostname();
+    // The default hostname is "localhost" which is a bit confusing
+    if hostname == "localhost" {
+        hostname = "unknown".to_owned();
+    }
+    hostname
+}
+
+#[cfg(not(target_os = "ios"))]
+fn local_platform() -> String {
+    #[cfg(target_os = "android")]
+    {
+        return "Android".to_owned();
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        return whoami::platform().to_string();
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+fn record_passive_peer(peer: config::DiscoveryPeer) {
+    let mut peers = config::LanPeers::load().peers;
+    let previous = peers
+        .iter()
+        .position(|p| p.is_same_peer(&peer))
+        .or_else(|| peers.iter().position(|p| p.id == peer.id))
+        .map(|i| peers.remove(i));
+    let unchanged = previous
+        .as_ref()
+        .map(|prev| {
+            prev.online
+                && prev.hostname == peer.hostname
+                && prev.platform == peer.platform
+                && peer.ip_mac.keys().all(|k| prev.ip_mac.contains_key(k))
+        })
+        .unwrap_or(false);
+    if unchanged {
+        return;
+    }
+    let Some(merged) = discovery::merge(peer, previous, peers.len()) else {
+        return;
+    };
+    peers.insert(0, merged);
+    config::LanPeers::store(&peers);
+    #[cfg(feature = "flutter")]
+    crate::flutter_ffi::main_load_lan_peers();
+}
+
+#[cfg(not(target_os = "ios"))]
 pub(super) fn start_listening() -> ResultType<()> {
     let addr = SocketAddr::from(([0, 0, 0, 0], get_broadcast_port()));
     let socket = std::net::UdpSocket::bind(addr)?;
@@ -46,28 +114,36 @@ pub(super) fn start_listening() -> ResultType<()> {
                             && is_local_ping(addr.ip(), default_net::get_interfaces)
                         {
                             let id = Config::get_id();
-                            if p.id == id {
+                            if !p.id.is_empty() && p.id == id {
                                 continue;
                             }
-                            if let Some(self_addr) = get_ipaddr_by_peer(&addr) {
-                                let mut msg_out = Message::new();
-                                let mut hostname = crate::whoami_hostname();
-                                // The default hostname is "localhost" which is a bit confusing
-                                if hostname == "localhost" {
-                                    hostname = "unknown".to_owned();
-                                }
-                                let peer = PeerDiscovery {
-                                    cmd: "pong".to_owned(),
-                                    mac: get_mac(&self_addr),
-                                    id,
-                                    hostname,
-                                    username: crate::platform::get_active_username(),
-                                    platform: whoami::platform().to_string(),
-                                    ..Default::default()
-                                };
-                                msg_out.set_peer_discovery(peer);
-                                socket.send_to(&msg_out.write_to_bytes()?, addr).ok();
+                            // Passively record Android/LAN peers sending pings so hotspot hosts
+                            // still discover clients even when AP-to-client broadcast is blocked.
+                            if !p.id.is_empty() && !p.hostname.is_empty() && discovery::valid_peer(&p) {
+                                record_passive_peer(config::DiscoveryPeer {
+                                    id: p.id.clone(),
+                                    ip_mac: HashMap::from([(addr.ip().to_string(), p.mac.clone())]),
+                                    username: p.username.clone(),
+                                    hostname: p.hostname.clone(),
+                                    platform: p.platform.clone(),
+                                    online: true,
+                                });
                             }
+                            let mac = get_ipaddr_by_peer(&addr)
+                                .map(|self_addr| get_mac(&self_addr))
+                                .unwrap_or_default();
+                            let mut msg_out = Message::new();
+                            let peer = PeerDiscovery {
+                                cmd: "pong".to_owned(),
+                                mac,
+                                id,
+                                hostname: local_device_name(),
+                                username: crate::platform::get_active_username(),
+                                platform: local_platform(),
+                                ..Default::default()
+                            };
+                            msg_out.set_peer_discovery(peer);
+                            socket.send_to(&msg_out.write_to_bytes()?, addr).ok();
                         }
                     }
                     _ => {}
@@ -189,11 +265,19 @@ fn get_ipaddr_by_peer<A: ToSocketAddrs>(peer: A) -> Option<IpAddr> {
 struct BroadcastSockets {
     sockets: Vec<UdpSocket>,
     local_macs: HashMap<IpAddr, String>,
+    targets: Vec<Ipv4Addr>,
+}
+
+fn push_unique_target(targets: &mut Vec<Ipv4Addr>, ip: Ipv4Addr) {
+    if !targets.contains(&ip) {
+        targets.push(ip);
+    }
 }
 
 fn create_broadcast_sockets() -> BroadcastSockets {
     let mut broadcast = BroadcastSockets::default();
     let mut ipv4s = Vec::new();
+    push_unique_target(&mut broadcast.targets, Ipv4Addr::BROADCAST);
     // TODO: maybe we should use a better way to get ipv4 addresses.
     // But currently, it's ok to use `[Ipv4Addr::UNSPECIFIED]` for discovery.
     // `default_net::get_interfaces()` causes undefined symbols error when `flutter build` on iOS simulator x86_64
@@ -201,6 +285,22 @@ fn create_broadcast_sockets() -> BroadcastSockets {
     for interface in default_net::get_interfaces() {
         for ipv4 in &interface.ipv4 {
             ipv4s.push(ipv4.addr.clone());
+            if !ipv4.addr.is_loopback() {
+                let ip_u32 = u32::from(ipv4.addr);
+                let mask_u32 = u32::from(ipv4.netmask);
+                if mask_u32 != 0 && mask_u32 != u32::MAX {
+                    let directed_bcast = Ipv4Addr::from(ip_u32 | !mask_u32);
+                    push_unique_target(&mut broadcast.targets, directed_bcast);
+                    // On Android hotspots, the host phone is typically at `.1` (e.g. 192.168.43.1).
+                    // Sending a unicast ping to it makes discovery work even when broadcast is filtered.
+                    if ipv4.addr.is_private() && mask_u32 <= 0xffff_ff00 {
+                        let gw = Ipv4Addr::from((ip_u32 & mask_u32) | 1);
+                        if gw != ipv4.addr {
+                            push_unique_target(&mut broadcast.targets, gw);
+                        }
+                    }
+                }
+            }
             if let Some(mac) = interface.mac_addr {
                 broadcast
                     .local_macs
@@ -230,7 +330,7 @@ fn send_query(broadcast: &BroadcastSockets) -> ResultType<()> {
     // We may not be able to get the mac address on mobile platforms.
     // So we need to use the id to avoid discovering ourselves.
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    let id = crate::ui_interface::get_id();
+    let id = Config::get_id();
     // `crate::ui_interface::get_id()` will cause error:
     // `get_id()` uses async code with `current_thread`, which is not allowed in this context.
     //
@@ -238,6 +338,16 @@ fn send_query(broadcast: &BroadcastSockets) -> ResultType<()> {
     // We can use the mac address to identify the device.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let id = "".to_owned();
+    #[cfg(target_os = "android")]
+    let peer = PeerDiscovery {
+        cmd: "ping".to_owned(),
+        id,
+        hostname: local_device_name(),
+        username: crate::platform::get_active_username(),
+        platform: local_platform(),
+        ..Default::default()
+    };
+    #[cfg(not(target_os = "android"))]
     let peer = PeerDiscovery {
         cmd: "ping".to_owned(),
         id,
@@ -245,9 +355,12 @@ fn send_query(broadcast: &BroadcastSockets) -> ResultType<()> {
     };
     msg_out.set_peer_discovery(peer);
     let out = msg_out.write_to_bytes()?;
-    let maddr = SocketAddr::from(([255, 255, 255, 255], get_broadcast_port()));
+    let port = get_broadcast_port();
     for socket in &broadcast.sockets {
-        allow_err!(socket.send_to(&out, maddr));
+        for target_ip in &broadcast.targets {
+            let maddr = SocketAddr::from((*target_ip, port));
+            allow_err!(socket.send_to(&out, maddr));
+        }
     }
     log::info!("discover ping sent");
     Ok(())
@@ -263,6 +376,7 @@ fn wait_response(
         .ok()
         .map(|addr| addr.ip())
         .filter(|ip| !ip.is_unspecified());
+    let own_id = Config::get_id();
 
     socket.set_read_timeout(timeout)?;
     while scan.is_open() {
@@ -273,6 +387,9 @@ fn wait_response(
                     Some(rendezvous_message::Union::PeerDiscovery(p)) => {
                         if p.cmd == "pong" {
                             if !discovery::valid_peer(&p) {
+                                continue;
+                            }
+                            if !own_id.is_empty() && p.id == own_id {
                                 continue;
                             }
 
